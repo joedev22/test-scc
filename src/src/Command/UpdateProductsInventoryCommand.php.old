@@ -1,0 +1,310 @@
+<?php
+
+
+namespace App\Command;
+
+use App\Entity\Channel\Channel;
+use App\Entity\Channel\ChannelPricing;
+use App\Entity\Product\ProductVariantTranslation;
+use Doctrine\ORM\EntityManagerInterface;
+use Sylius\Component\Core\Model\ChannelInterface;
+use Sylius\Component\Core\Model\ProductInterface;
+use Sylius\Component\Core\Model\ProductVariant;
+use Sylius\Component\Product\Factory\ProductVariantFactoryInterface;
+use Sylius\Component\Resource\Repository\RepositoryInterface;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\InputArgument;
+use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\HttpClient\HttpClient;
+
+ini_set("default_socket_timeout", 1000);
+
+class UpdateProductsInventoryCommand extends Command
+{
+    protected static $defaultName = 'update:product-inventory';
+
+    private $entityManager;
+    private $channelRepository;
+    private $productVariantFactory;
+    private $apiUrl='http://41.227.23.195:8047/ServiceManageTech.svc/Productstock/';
+
+    public function __construct(
+        EntityManagerInterface $entityManager,
+        RepositoryInterface $channelRepository,
+        ProductVariantFactoryInterface $productVariantFactory,
+    )
+    {
+        $this->entityManager = $entityManager;
+        $this->channelRepository = $channelRepository;
+        $this->productVariantFactory = $productVariantFactory;
+
+        parent::__construct();
+    }
+
+    protected function configure()
+    {
+        $this
+            ->setDescription('Update the inventory of products.')
+            ->setHelp('This command updates the inventory of products in Sylius.')
+            ->addArgument('input-type', InputArgument::OPTIONAL, 'Input type : api or file')
+            ->addOption('variants', 'c');
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output)
+    {
+        $numberOfUpdatedProducts = 0;
+        $batchSize = 100; // Set the desired batch size for bulk updates
+
+        // Get the default channel
+        $defaultChannel = $this->channelRepository->findOneByCode('FASHION_WEB');
+
+        // Fetch only the necessary product data
+        $productRepository = $this->entityManager->getRepository(ProductInterface::class);
+        $productQueryBuilder = $productRepository->createQueryBuilder('p')
+            ->leftJoin('p.variants', 'v')
+            ->addSelect('v')
+            ->setMaxResults($batchSize);
+
+        // Set the inventory quantity for products
+        $fetchFrom = $input->getArgument('input-type') ? 'fetchProductsInventoryFrom'.ucfirst($input->getArgument('input-type')):'fetchProductsInventoryFromApi';
+        $inventory = $this->{$fetchFrom}();
+
+        $iteration = 0;
+        $totalUpdated = 0;
+        $checkedProducts = [];
+
+        while (true) {
+            $iteration++;
+            $offset = ($iteration - 1) * $batchSize;
+
+            // Fetch a batch of products
+            $products = $productQueryBuilder
+                ->setFirstResult($offset)
+                ->getQuery()
+                ->getResult();
+
+            if (empty($products)) {
+                break;
+            }
+
+            $newProducts = ["F50302723"];
+            foreach ($products as $product) {
+
+                if (in_array($product->getCode(), $checkedProducts)){
+                    continue;
+                }
+                // Retrieve the existing variant of the product
+                /*if ($input->getOption('variants')) {
+                    if (count($product->getVariants()) < 5) {
+                        $output->writeln($product->getCode());
+                        $newProducts [] = $product->getCode();
+                    }
+                }*/
+                // Find the corresponding inventory value based on the product code (BarcodeNo)
+                $productCode = $product->getCode();
+                $matchingInventory = array_filter($inventory, function ($item) use ($productCode) {
+                    return $item['No'] === $productCode;
+                });
+                // Reset the array keys
+                $matchingInventory = array_values($matchingInventory);
+                // Update the on-hand quantity if a matching inventory is found
+
+                if (!empty($matchingInventory)) {
+                    if (in_array($product->getCode(), $newProducts)) {
+                        $output->writeln($product->getCode());
+                        $product=$this->addVariantsToProduct($product, $matchingInventory, $defaultChannel);
+                    }else {
+                        continue;
+                    }
+                }
+                $numberOfUpdatedProducts++;
+
+                // Flush the changes periodically in batches
+                if ($numberOfUpdatedProducts % $batchSize === 0) {
+                    $this->entityManager->flush();
+                    //$this->entityManager->clear();
+                    $totalUpdated += $numberOfUpdatedProducts;
+                    //$output->writeln("<info>{$totalUpdated} products inventory has been updated so far...</info>");
+                    $numberOfUpdatedProducts = 0;
+                }
+                $checkedProducts [] = $product->getCode();
+            }
+
+            // Persist the changes for the batch
+            $this->entityManager->flush();
+            $this->entityManager->clear();
+        }
+
+        $totalUpdated += $numberOfUpdatedProducts;
+
+        $output->writeln("<info>{$totalUpdated} products inventory has been updated successfully.</info>");
+
+        return Command::SUCCESS;
+    }
+
+    private function fetchProductsInventoryFromApi()
+    {
+        $httpClient = HttpClient::create();
+        $response = $httpClient->request('POST', $this->apiUrl, [
+            'headers' => [
+                'Content-Type' => 'application/json',
+            ],
+            'body' => json_encode([
+                'itemNo' => '',
+                'company' => 'fnac',
+            ]),
+        ]);
+
+        if ($response->getStatusCode() === 200) {
+            $content = $response->toArray();
+            $results = $content['ProductStockResult'];
+
+            // Extract "BarcodeNo" and "Inventory" from each result
+            $filteredResults = [];
+            foreach ($results as $result) {
+                $filteredResults[] = [
+                    'No' => $result['No'],
+                    'InventoryDeposit'=> $result['InventoryDeposit'],
+                    'InventorySfax'=> $result['InventorySfax'],
+                    'InventorySousse'=> $result['InventorySousse'],
+                    'InventoryTunis'=> $result['InventoryTunis'],
+                ];
+            }
+
+            return $filteredResults;
+        }
+
+        return [];
+    }
+
+    private function fetchProductsInventoryFromFile()
+    {
+        // Replace with the actual file path to your JSON data
+        $jsonFilePath = '/srv/sylius/imports/api_stock.json';
+
+        // Read JSON data from the file
+        $jsonString = file_get_contents($jsonFilePath);
+
+        if ($jsonString === false) {
+            throw new \RuntimeException('Unable to read JSON data from the file.');
+        }
+
+        $jsonData = json_decode($jsonString, true);
+
+        if ($jsonData === null) {
+            throw new \RuntimeException('Invalid JSON data in the file.');
+        }
+
+        // Extract "ProductStockResult" from the JSON data
+        $results = $jsonData['ProductStockResult'];
+
+        // Extract specific fields and format the data as needed
+        $filteredResults = [];
+        foreach ($results as $result) {
+            $filteredResults[] = [
+                'No' => $result['No'],
+                'InventoryDeposit' => $result['InventoryDeposit'],
+                'InventorySfax' => $result['InventorySfax'],
+                'InventorySousse' => $result['InventorySousse'],
+                'InventoryTunis' => $result['InventoryTunis'],
+            ];
+        }
+
+        return $filteredResults;
+    }
+
+    private function addVariantsToProduct
+    (
+        ProductInterface $product,
+        array $matchingInventory,
+        Channel $defaultChannel
+    ): ProductInterface
+    {
+        // Get the first variant as a template for duplication
+        $templateVariant = $product->getVariants()->first();
+        $productVariantCode = $templateVariant->getCode();
+        $productVariantTunisExist=false;
+
+        if (substr($productVariantCode, -strlen('-Inventory')) === '-Inventory') {
+            return $product;
+        }else {
+            foreach ($product->getVariants() as $variant) {
+                $product->removeVariant($variant);
+                $this->entityManager->flush();
+            }
+        }
+
+
+
+        if (substr($productVariantCode, -strlen('-Tunis')) === '-Tunis') {
+            //$productVariantTunisExist=true;
+        }
+
+        // Find the channel pricing for the product variant and default channel
+        $templateChannel = $templateVariant->getChannelPricingForChannel($defaultChannel);
+
+        // Create new variants based on the template
+        $newVariantsData = [
+            ['code' => $matchingInventory[0]['No'] . '-Inventory', 'inventory' => 'Inventory', 'name' => 'Inventory'],
+            ['code' => $matchingInventory[0]['No'] . '-Tunis', 'inventory' => 'InventoryTunis', 'name' => 'Tunis'],
+            ['code' => $matchingInventory[0]['No'] . '-Sousse', 'inventory' => 'InventorySousse', 'name' => 'Sousse'],
+            ['code' => $matchingInventory[0]['No'] . '-Sfax', 'inventory' => 'InventorySfax', 'name' => 'Sfax'],
+            ['code' => $matchingInventory[0]['No'] . '-Deposit', 'inventory' => 'InventoryDeposit', 'name' => 'Deposit'],
+        ];
+        if(!$productVariantTunisExist){
+            foreach ($newVariantsData as $variantData) {
+                // Clone the template variant
+                //$newVariant = clone $templateVariant;
+                $newChannel = clone $templateChannel;
+
+                $productVariant = $this->productVariantFactory->createNew();
+                $productVariant->setCode($variantData['code']);
+                $productVariant->setName($variantData['name']);
+                $frenchTranslation = new ProductVariantTranslation();
+                $frenchTranslation->setLocale('fr_FR');
+                $frenchTranslation->setName($variantData['name']);
+                $productVariant->addTranslation($frenchTranslation);
+                $productVariant->setProduct($product);
+                if($variantData['inventory']!=='Inventory'){
+                    $productVariant->setOnHand((int) $matchingInventory[0][$variantData['inventory']]);
+                }else{
+                    $productVariant->setOnHand((int) $matchingInventory[0]['InventoryTunis']+
+                        $matchingInventory[0]['InventorySousse']+$matchingInventory[0]['InventorySfax']+
+                        $matchingInventory[0]['InventoryDeposit']);
+                }
+                $productVariant->setTracked(true);
+                $channelPricing = $newChannel;
+                $channelPricing->setChannelCode($defaultChannel->getCode());
+                $productVariant->addChannelPricing($channelPricing);
+                $product->addVariant($productVariant);
+            }
+            //$product->removeVariant($product->getVariants()->first());
+        }else{
+            foreach ($newVariantsData as $variantData) {
+                $productVariants=$product->getVariants();
+                if (substr($variantData['code'], -strlen('-Tunis')) === '-Tunis') {
+                    $productVariant = $productVariants[0];
+                    $productVariant->setOnHand((int)$matchingInventory[0][$variantData['inventory']]);
+                }elseif (substr($variantData['code'], -strlen('-Sousse')) === '-Sousse') {
+                    $productVariant = $productVariants[1];
+                    $productVariant->setOnHand((int)$matchingInventory[0][$variantData['inventory']]);
+                }elseif (substr($variantData['code'], -strlen('-Sfax')) === '-Sfax') {
+                    $productVariant = $productVariants[2];
+                    $productVariant->setOnHand((int)$matchingInventory[0][$variantData['inventory']]);
+                }elseif (substr($variantData['code'], -strlen('-Deposit')) === '-Deposit') {
+                    $productVariant = $productVariants[3];
+                    $productVariant->setOnHand((int)$matchingInventory[0][$variantData['inventory']]);
+                }elseif (substr($variantData['code'], -strlen($variantData['code'])) === $variantData['code']) {
+                    $productVariant = $productVariants[4];
+                    $productVariant->setOnHand((int) $matchingInventory[0]['InventoryTunis']+
+                        $matchingInventory[0]['InventorySousse']+$matchingInventory[0]['InventorySfax']+
+                        $matchingInventory[0]['InventoryDeposit']);
+                }
+            }
+        }
+        $this->entityManager->persist($product);
+
+        return $product;
+    }
+}
